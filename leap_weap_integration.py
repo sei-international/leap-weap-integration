@@ -1,7 +1,9 @@
 import sys
+import atexit # to clear LEAP's before scenario script if the run stops early
 from errno import WSAEDQUOT
 from ntpath import altsep
 import win32com.client as win32
+import pythoncom # for writing LEAP.AreaSetting(), a property with an argument
 import win32gui
 import yaml
 import time
@@ -105,15 +107,15 @@ def check_branch_var(app, branch_path, variable, unit) :
     if app_name == 'LEAP' :
         if app.Branches.Exists(branch_path) :
             if app.Branches(branch_path).VariableExists(variable) :
-                if app.Branches(branch_path).Variable(variable).DataUnitText == unit :
+                if app.Branches(branch_path).Variable(variable).DataUnitText.casefold() == unit.casefold() : # LEAP 2027 writes "No data", config.yml "No Data"
                     check_passed = True
     if app_name == 'WEAP' :
         if app.BranchExists(branch_path) :
             if app.Branch(branch_path).VariableExists(variable) :
-                if app.Branch(branch_path).Variable(variable).ScaleUnit == unit :
+                if app.Branch(branch_path).Variable(variable).ScaleUnit.casefold() == unit.casefold() :
                     check_passed = True
     if not check_passed :
-        msg = _('The active {a} area does not contain the required variable {b}:{v} with unit {v}. Please check the area and try again. Exiting...').format(a = app_name, b = branch_path, v = variable, u = unit)
+        msg = _('The active {a} area does not contain the required variable {b}:{v} with unit {v}. Please check the area and try again. Exiting...').replace('with unit {v}', 'with unit {u}').format(a = app_name, b = branch_path, v = variable, u = unit)
         logging.error(msg)
         sys.exit(msg)
         #leap.CloseProgressBar()
@@ -221,6 +223,93 @@ def reopen_weap_area(weap):
     if area_changed:
         weap.ActiveArea = original_area_name
 # reopen_weap_area(weap)
+
+# functions that read and write LEAP's before scenario script. LEAP 2027 deprecates LEAP.BeforeScenarioCalc and shows a modal
+# "Deprecated function" dialog when it is used, which stops an unattended run; AreaSetting("BeforeScenarioCalc") replaces it.
+# Writing a property with an argument needs a raw property put in late-bound pywin32. Older LEAP versions fall back to the old property.
+def get_leap_beforescenariocalc(leap):
+    try:
+        return leap.AreaSetting("BeforeScenarioCalc")
+    except Exception:
+        return leap.BeforeScenarioCalc
+
+def set_leap_beforescenariocalc(leap, value):
+    try:
+        leap._oleobj_.Invoke(leap._oleobj_.GetIDsOfNames("AreaSetting"), 0, pythoncom.DISPATCH_PROPERTYPUT, 0, "BeforeScenarioCalc", value)
+    except Exception:
+        leap.BeforeScenarioCalc = value
+
+# function that writes a LEAP variable's expression for a given region and scenario without changing LEAP's active region and
+# scenario. Changing LEAP.ActiveRegion makes LEAP redo its region-dependent work, which costs seconds per change in a large area.
+# LEAP 2027 makes Variable.ExpressionRS(Region, Scenario) writable; writing a property with arguments needs a raw property put in
+# late-bound pywin32. Older LEAP versions fall back to switching region and scenario and writing Variable.Expression.
+def set_leap_expression_rs(leap, variable, region, scenario, expression):
+    try:
+        variable._oleobj_.Invoke(variable._oleobj_.GetIDsOfNames("ExpressionRS"), 0, pythoncom.DISPATCH_PROPERTYPUT, 0, region, scenario, expression)
+    except Exception:
+        if leap.ActiveRegion != region:
+            leap.ActiveRegion = region
+        if leap.ActiveScenario != scenario:
+            leap.ActiveScenario = scenario
+        variable.Expression = expression
+
+# functions that hold LEAP's screen refreshes during long batches of API calls (LEAP 2027 and later). Without them LEAP redraws
+# the view after calls such as changing ActiveRegion, which is very slow when a heavy chart is on screen.
+# End is also registered to run at exit, so LEAP never stays frozen if the run stops inside a batch.
+leap_bulk_update_on = False
+
+def begin_leap_bulk_update(leap):
+    global leap_bulk_update_on
+    if leap_bulk_update_on: return
+    try:
+        leap.BeginBulkUpdate()
+        leap_bulk_update_on = True
+        atexit.register(end_leap_bulk_update, leap)
+    except Exception as e:
+        logging.warning("Could not start LEAP bulk update ({e}); continuing with screen refreshes.".format(e = e))
+
+def end_leap_bulk_update(leap):
+    global leap_bulk_update_on
+    if not leap_bulk_update_on: return
+    atexit.unregister(end_leap_bulk_update)
+    leap_bulk_update_on = False
+    try:
+        leap.EndBulkUpdate()
+    except Exception as e:
+        logging.warning("Could not end LEAP bulk update ({e}).".format(e = e))
+
+# function that shows a view that is cheap to redraw (Analysis view on Key Assumptions), so the run doesn't depend on
+# whatever view LEAP restored when the area was opened.
+def show_light_leap_view(leap):
+    try:
+        leap.ActiveView = "Analysis"
+        leap.ActiveBranch = "Key Assumptions"
+    except Exception as e:
+        logging.warning("Could not switch LEAP to a light view ({e}); continuing.".format(e = e))
+
+# function that returns True for LEAP versions with area settings (2027 and later). There, writing any area setting, including the
+# before scenario script, marks all results out of date (LEAP API help, LEAP.AreaSetting), so LEAP recalculates every scenario
+# the next time results are read. The integration then doesn't set a before scenario script: kill_excel() runs before each LEAP calculation instead.
+def leap_has_area_settings(leap):
+    try:
+        leap.AreaSetting("BeforeScenarioCalc")
+        return True
+    except Exception:
+        return False
+
+# function that clears the before scenario script set by the integration procedure. Runs once: after the last iteration, or at exit if the run stops early.
+# Does nothing unless the integration procedure set the script (older LEAP versions only).
+leap_beforescenariocalc_set = False
+
+def clear_leap_beforescenariocalc(leap):
+    global leap_beforescenariocalc_set
+    if not leap_beforescenariocalc_set: return
+    leap_beforescenariocalc_set = False
+    atexit.unregister(clear_leap_beforescenariocalc)
+    try:
+        set_leap_beforescenariocalc(leap, "")
+    except Exception as e:
+        logging.warning("Could not clear LEAP area's before scenario script ({e}); clear it in LEAP's area settings before the next run.".format(e = e))
 
 #==================================================================================================#
 #                                         MAIN ROUTINE                                             #
@@ -445,13 +534,13 @@ def main_integration():
                     corr_leap_scenario_predef = [i for i in scenarios['predefined scenarios'] if scenarios['predefined scenarios'][i] == s.name]
                     if corr_leap_scenario_predef:
                         scenarios_map.update({corr_leap_scenario_predef[0] : s.name})
-			if runfrom_app == "LEAP" :
-				if s.Name in scenarios_map.keys():
-					other_app_obj.Scenarios(scenarios_map[s.Name]).ResultsShown = True
-			elif runfrom_app == "WEAP" :
-				corr_leap_scenario = [i for i in scenarios_map if scenarios_map[i] == s.Name]
-				if corr_leap_scenario:
-					other_app_obj.Scenarios(corr_leap_scenario[0]).ResultsShown = True
+            if runfrom_app == "LEAP" :
+                if s.Name in scenarios_map.keys():
+                    other_app_obj.Scenarios(scenarios_map[s.Name]).ResultsShown = True
+            elif runfrom_app == "WEAP" :
+                corr_leap_scenario = [i for i in scenarios_map if scenarios_map[i] == s.Name]
+                if corr_leap_scenario:
+                    other_app_obj.Scenarios(corr_leap_scenario[0]).ResultsShown = True
 
 
     if not at_least_1_calculated :
@@ -510,6 +599,8 @@ def main_integration():
     # check that Maximum Avaiability variable in LEAP points to monthly availability variables
     else : 
         logging.info(_('RESTART: Ensuring "Maximum Availability"-variable in LEAP points to user variables containing monthly estimates from WEAP.'))
+        show_light_leap_view(leap)
+        begin_leap_bulk_update(leap)
         weap_hydro_branches = config_params['WEAP']['Hydropower_plants']['dams'].keys()
         for i in range(0, len(weap_scenarios)):
             for wb in weap_hydro_branches:
@@ -521,20 +612,19 @@ def main_integration():
                 for lb in leap_hpps: # there might be multiple corresponding to this WEAP HPP
                     leap_path = config_params['LEAP']['Hydropower_plants']['plants'][lb]['leap_path']
                     leap_region = config_params['LEAP']['Hydropower_plants']['plants'][lb]['leap_region']
-                    # Make sure we are in the correct region 
-                    if leap.ActiveRegion != leap_region:
-                        leap.ActiveRegion = leap_region
+                    # Region and scenario are passed to ExpressionRS, so LEAP's active region isn't changed (slow in a large area)
 
                     # If non-optimized run, only check "Exogeneous capacity". If equal zero, don't bother checking expression
-                    if leap.Branches(leap_path).Variable("Minimum Capacity") is None: 
-                        if leap.Branches(leap_path).Variable("Exogenous Capacity").Expression == "0": continue
+                    if leap.Branches(leap_path).Variable("Minimum Capacity") is None:
+                        if leap.Branches(leap_path).Variable("Exogenous Capacity").ExpressionRS(leap_region, leap_scenarios[i]) == "0": continue
 
                     if leap.Branches(leap_path).Variable("Maximum Availability").ExpressionRS(leap_region, leap_scenarios[i]) != SeasonalValue_expression :
                         logging.info(_('Scenario {s}').format(s=leap_scenarios[i]))
                         msg = _('Maximum availability in LEAP branch {l} is not set to SeasonalValue-()-function, this does not appear to be a restart. Exiting...').format(l =lb)
                         leap.CloseProgressBar()
-                        logging.error(msg)                            
+                        logging.error(msg)
                         sys.exit(msg)
+        end_leap_bulk_update(leap)
 
     # Initial AMES run, to provide macroeconomic variables to LEAP
     if using_ames:
@@ -576,6 +666,26 @@ def main_integration():
     target_weap_results = list(config_params['WEAP']['Hydropower_plants']['dams'].keys())
     if using_ames:
         target_ames_results = config_params['AMES']['LEAP']['target_variables']
+
+    # Unless the config file specifies otherwise, add a before scenario script that kills all Excel processes for the whole run. This can help avoid errors when calculating multiple scenarios.
+    # It is set once here and cleared once after the last iteration, never between a LEAP calculation and the export of its results.
+    if config_params['LEAP']['Custom before scenario script'] == "True":
+        logging.info("Using LEAP area's pre-existing before scenario script. Note: it's advisable to integrate contents of kill_excel.vbs into this script.")
+    elif leap_has_area_settings(leap):
+        # LEAP 2027 and later: changing the before scenario script marks all results out of date, which made LEAP calculate every
+        # scenario twice per iteration and would leave the final results out of date. Leave the area's setting as it is.
+        logging.info("LEAP 2027 or later: leaving the area's before scenario script as it is (changing it marks results out of date). Excel is closed before each LEAP calculation instead.")
+    else:
+        if get_leap_beforescenariocalc(leap) != "":
+            leap.CloseProgressBar()
+            msg = "LEAP area has a before scenario script; this is incompatible with integration procedure unless 'Custom before scenario script' is set to True in config.yml."
+            logging.error(msg)
+            sys.exit(msg)
+
+        set_leap_beforescenariocalc(leap, os.path.join(os.getcwd(), "kill_excel.vbs"))
+        global leap_beforescenariocalc_set
+        leap_beforescenariocalc_set = True
+        atexit.register(clear_leap_beforescenariocalc, leap)  # Clear it however the run ends (normally, by error or by sys.exit)
 
     while completed_iterations <= max_iterations :
         logging.info(_("Completed iterations: {i}").format(i = completed_iterations))
@@ -653,6 +763,10 @@ def main_integration():
                 sys.exit(msg)
 
         logging.info(('Finished calculating WEAP. Moving hydropower maximum availabilities from WEAP to LEAP....'))
+
+        # Hold LEAP's screen refreshes while availabilities and water pumping are written; ended before LEAP calculates
+        show_light_leap_view(leap)
+        begin_leap_bulk_update(leap)
 
         #------------------------------------------------------------------------------------------------------------------------
         # Move hydropower availability information from WEAP to LEAP.
@@ -764,21 +878,19 @@ def main_integration():
                     leap_path = config_params['LEAP']['Hydropower_plants']['plants'][lb]['leap_path']
                     leap_region = config_params['LEAP']['Hydropower_plants']['plants'][lb]['leap_region']
                     leap_region_id = leap_region_ids[leap_region]
-                    
-                    # Make sure we are in the correct region 
-                    if leap.ActiveRegion != leap_region:
-                        leap.ActiveRegion = leap_region
 
-                    if leap.Branches(leap_path).Variable("Minimum Capacity") is None: 
-                        if leap.Branches(leap_path).Variable("Exogenous Capacity").Expression == "0": continue
+                    # Region and scenario are passed to ExpressionRS, so LEAP's active region isn't changed (slow in a large area)
+
+                    if leap.Branches(leap_path).Variable("Minimum Capacity") is None:
+                        if leap.Branches(leap_path).Variable("Exogenous Capacity").ExpressionRS(leap_region, leap_scenarios[i]) == "0": continue
 
                     # check that for this region and scenario HPP maximum availability points to monthly user variables of Maximum Availabilities
                     if restart is None:
                         if completed_iterations == 0 :
                             if leap.Branches(leap_path).Variable("Maximum Availability").ExpressionRS(leap_region, leap_scenarios[i]) != SeasonalValue_expression :
                                 logging.info(('Updating "Maximum Availability"-variable for this power plant to use SeasonalValue()-function to point to user variables'))
-                                leap.Branches(leap_path).Variable("Maximum Availability").Expression = SeasonalValue_expression
-                    #else : 
+                                set_leap_expression_rs(leap, leap.Branches(leap_path).Variable("Maximum Availability"), leap_region, leap_scenarios[i], SeasonalValue_expression)
+                    #else :
                     #     if completed_iterations == restart_iteration:
                     #        if leap.Branches(leap_path).Variable("Maximum Availability").ExpressionRS(leap_region, leap_scenarios[i]) != SeasonalValue_expression :
                     #            logging.info(('Updating "Maximum Availability"-variable for this power plant to use SeasonalValue()-function to point to user variables'))
@@ -818,8 +930,9 @@ def main_integration():
                         weap_max_avail_this_month = [100 if value >100 else value for value in weap_max_avail_this_month]
 
                         # Set LEAP user variable to WEAP generation
-                        leap.Branches(leap_path).Variable(uservariable_this_month).Expression = "interp(" + ", ".join(f"{year}, {value}" for year, value in zip(years, weap_max_avail_this_month)) + ")"
+                        set_leap_expression_rs(leap, leap.Branches(leap_path).Variable(uservariable_this_month), leap_region, leap_scenarios[i], "interp(" + ", ".join(f"{year}, {value}" for year, value in zip(years, weap_max_avail_this_month)) + ")")
                         # # Note: Would be more error proof with ExpressionRS(), and would avoid slow leap.ActiveRegion call, but ExpressionRS doesnt allow setting expression via the API
+                        # # (LEAP 2027 allows it: set_leap_expression_rs uses ExpressionRS, and falls back to ActiveRegion + Expression in older versions)
         # END: Move hydropower availability information from WEAP to LEAP.
 
         #------------------------------------------------------------------------------------------------------------------------
@@ -846,10 +959,8 @@ def main_integration():
                             val += weap.ResultValue("".join([wb.FullName, weap_pump_var]), y, 1, weap_scenarios[i], y, 12, 'Total')
                         expr = "".join([expr,str(y),LIST_SEPARATOR,str(val),LIST_SEPARATOR])
                     expr = "".join([expr[0:-1], ")"])
-                    leap.ActiveRegion = lr
-                    leap.ActiveScenario = leap_scenarios[i]
                     logging.info('\t\t' + _('Region: {r}').format(r = lr))
-                    leap.Branches(leap_branch).Variables("Activity Level").Expression = expr
+                    set_leap_expression_rs(leap, leap.Branches(leap_branch).Variables("Activity Level"), lr, leap_scenarios[i], expr)
 
                 logging.info('\t' + _('{b} basin: Industrial and domestic').format(b = leap_basin))
                 leap_branch = None
@@ -873,15 +984,14 @@ def main_integration():
                             val += weap.ResultValue("".join([wb.FullName, weap_pump_var]), y, 1, weap_scenarios[i], y, 12, 'Total')
                         expr = "".join([expr,str(y),LIST_SEPARATOR,str(val),LIST_SEPARATOR])
                     expr = "".join([expr[0:-1], ")"])
-                    leap.ActiveRegion = lr
-                    leap.ActiveScenario = leap_scenarios[i]
                     logging.info('\t\t' + _('Region: {r}').format(r = lr))
-                    leap.Branches(leap_branch).Variables("Activity Level").Expression = expr
+                    set_leap_expression_rs(leap, leap.Branches(leap_branch).Variables("Activity Level"), lr, leap_scenarios[i], expr)
 		# END: Move agricultural water requirements from WEAP to LEAP.
 
         #------------------------------------------------------------------------------------------------------------------------
         # Calculate LEAP
         #------------------------------------------------------------------------------------------------------------------------
+        end_leap_bulk_update(leap)
         msg = _('Calculating LEAP area (iteration {i})').format(i = completed_iterations+1)
         leap.ShowProgressBar(procedure_title, msg)
         leap.SetProgressBar(50)
@@ -889,26 +999,13 @@ def main_integration():
         logging.info(msg)
         kill_excel()
 
-        # Unless the config file specifies otherwise, temporarily add a before scenario script that kills all Excel processes. This can help avoid errors when calculating multiple scenarios.
-        set_beforescenariocalc = False  # Indicates if integration procedure has set LEAP area's before scenario script
-
-        if config_params['LEAP']['Custom before scenario script'] == "True":
-            logging.info("Using LEAP area's pre-existing before scenario script. Note: it's advisable to integrate contents of kill_excel.vbs into this script.")
-        else:
-            if leap.BeforeScenarioCalc != "":
-                leap.CloseProgressBar()
-                msg = "LEAP area has a before scenario script; this is incompatible with integration procedure unless 'Custom before scenario script' is set to True in config.yml."
-                logging.error(msg)
-                sys.exit(msg)
-            
-            leap.BeforeScenarioCalc = os.path.join(os.getcwd(), "kill_excel.vbs")
-            set_beforescenariocalc = True
-
-        try:        
+        # The before scenario script is handled before the iteration loop (not set at all in LEAP 2027 or later) and cleared after it.
+        # Don't change it here: in LEAP 2027, changing it marks results out of date, and LEAP then recalculates everything when the
+        # results favorite is opened.
+        try:
             leap.Calculate(False)
-        finally:
-            if set_beforescenariocalc:
-                leap.BeforeScenarioCalc = ""
+        except TypeError:  # LEAP 2027 takes no argument (same meaning: only out-of-date results); pywin32 raises this before calling LEAP
+            leap.Calculate()
 
         logging.info('Finished calculating LEAP.')
 
@@ -1163,6 +1260,9 @@ def main_integration():
                         logging.error(msg)
                         sys.exit(msg)
     
+    # Remove the before scenario script added for this run, so the area is saved without it
+    clear_leap_beforescenariocalc(leap)
+
     msg = _('Completed WEAP-LEAP integration procedure')
     leap.ShowProgressBar(procedure_title, msg)
     leap.SetProgressBar(100)
